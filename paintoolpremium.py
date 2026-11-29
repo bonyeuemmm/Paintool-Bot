@@ -531,6 +531,8 @@ STOP_TIMER = {"enabled": False, "hours": 6, "close_apps": False}
 MONITOR_ONLY = False
 RETRY_COUNTDOWN_ON = True  # đếm ngược trước khi rejoin (mặc định bật)
 AUTO_LOGIN_KEY = True  # tự xác thực key đã lưu khi mở tool (mặc định bật)
+INACTIVITY_REJOIN_ON = True  # tự quét và vào lại map khi tab không có hoạt động (mặc định bật)
+INACTIVITY_REJOIN_MIN = 10  # số phút không hoạt động trước khi vào lại (1–60)
 SCREEN_ARCHIVE = {"enabled": False}
 ROBLOX_VERSIONS = {}
 SHOT_DIR = "/sdcard/Pictures/PainTool"
@@ -1234,7 +1236,7 @@ def load_saved_config():
     global GFX_LOW, GFX_FPS, GFX_AUTO, AUTO_RESTART_HOURS, AUTO_RESTART_ACTION
     global KEY_AUTO, WB_DETECT, OVERLAY_DETECT, SERVER_HOP, HOP_PING_MS
     global GAME_PROFILES, PACKAGE_GAMES
-    global AI_API_KEY, AI_ENABLED, MONITOR_ONLY, RETRY_COUNTDOWN_ON, AUTO_LOGIN_KEY
+    global AI_API_KEY, AI_ENABLED, MONITOR_ONLY, RETRY_COUNTDOWN_ON, AUTO_LOGIN_KEY, INACTIVITY_REJOIN_ON, INACTIVITY_REJOIN_MIN
     global QUIET_HOURS, STOP_TIMER, SCREEN_ARCHIVE, ROBLOX_VERSIONS
     if not os.path.exists(CONFIG_FILE):
         return
@@ -1255,6 +1257,11 @@ def load_saved_config():
     MONITOR_ONLY = bool(data.get("monitor_only", MONITOR_ONLY))
     RETRY_COUNTDOWN_ON = bool(data.get("retry_countdown_on", RETRY_COUNTDOWN_ON))
     AUTO_LOGIN_KEY = bool(data.get("auto_login_key", AUTO_LOGIN_KEY))
+    INACTIVITY_REJOIN_ON = bool(data.get("inactivity_rejoin_on", INACTIVITY_REJOIN_ON))
+    try:
+        INACTIVITY_REJOIN_MIN = min(60, max(1, int(data.get("inactivity_rejoin_min", INACTIVITY_REJOIN_MIN))))
+    except (TypeError, ValueError):
+        pass
     SCREEN_ARCHIVE.update(data.get("screen_archive", {}))
     ROBLOX_VERSIONS.update(data.get("app_versions", {}))
     _ai = data.get("ai_settings", {})
@@ -1420,6 +1427,8 @@ def _build_config_dict():
             "monitor_only": MONITOR_ONLY,
             "retry_countdown_on": RETRY_COUNTDOWN_ON,
             "auto_login_key": AUTO_LOGIN_KEY,
+            "inactivity_rejoin_on": INACTIVITY_REJOIN_ON,
+            "inactivity_rejoin_min": INACTIVITY_REJOIN_MIN,
             "screen_archive": SCREEN_ARCHIVE,
             "app_versions": ROBLOX_VERSIONS,
             "package_prefix": PACKAGE_PREFIX,
@@ -1672,26 +1681,6 @@ def msg_info(text):
 
 def msg_done(text):
     print(f"\n {C.GRN}[✓] {text}{C.R}")
-
-def run_action(fn, *args, **kwargs):
-    """Thao tác trong menu: 'Đang xử lý...' (vàng), rồi 'Thành công' (xanh lá) hoặc 'Thất bại' (đỏ)."""
-    flash("Đang xử lý...", "info")
-    try:
-        res = fn(*args, **kwargs)
-    except Exception as e:
-        flash(f"Thất bại: {e}", "err")
-        return None
-    if res is False:
-        flash("Thất bại", "err")
-        return res
-    flash("Thành công", "ok")
-    return res
-
-def flash(text, kind="info", secs=1.5):
-    """Dòng thông báo ngắn: dấu ▸ tím, chữ màu theo loại (info/warn vàng, ok xanh lá, err đỏ), hiện vài giây."""
-    color = {"info": C.YEL, "warn": C.YEL, "ok": C.GRN, "err": C.RED}.get(kind, C.YEL)
-    print(f" {C.PUR}▸{C.R} {color}{text}{C.R}")
-    time.sleep(secs)
 
 def msg_warn(text):
     print(f" {C.YEL}[!] {text}{C.R}")
@@ -4017,6 +4006,31 @@ MAP_CHECK_SEC = 60      # cứ 60 giây kiểm tra một lần
 MAP_GRACE_SEC = 120     # sau khi mở tab, chờ tối thiểu 2 phút mới kiểm tra
 LAST_MAP_CHECK = {}
 
+INACTIVITY_CHECK_SEC = 60  # kiểm tra không hoạt động mỗi 1 phút
+LAST_INACTIVITY_CHECK = [0.0]
+
+def inactivity_check_tick(packages):
+    """Tab không có hoạt động (log) quá số phút đã đặt thì coi như bị kick và vào lại map."""
+    if stop_start or not INACTIVITY_REJOIN_ON or MONITOR_ONLY:
+        return
+    now = time.time()
+    if now - LAST_INACTIVITY_CHECK[0] < INACTIVITY_CHECK_SEC:
+        return
+    LAST_INACTIVITY_CHECK[0] = now
+    limit = INACTIVITY_REJOIN_MIN * 60
+    for pkg in packages:
+        if pkg in TAMPER_HOLD or now - LAUNCHED_AT.get(pkg, 0) < MAP_GRACE_SEC:
+            continue
+        if not is_app_running(pkg):
+            continue
+        last = max(LAST_ACTIVITY.get(pkg, 0), LAUNCHED_AT.get(pkg, 0))
+        if now - last < limit:
+            continue
+        LAST_ACTIVITY[pkg] = now  # tránh kích hoạt lặp lại trong lúc đang vào lại
+        log_event("INACTIVE", pkg, f"Không hoạt động {INACTIVITY_REJOIN_MIN} phút: vào lại map")
+        print(f"\033[1;33m[*] {tab_label(pkg)}: không có hoạt động {INACTIVITY_REJOIN_MIN} phút, tự vào lại map...\033[0m")
+        recover_tab(pkg, "Không hoạt động (nghi bị kick)")
+
 def map_watch_tick(packages):
     """Tự kiểm tra package đang chạy nhưng chưa vào map.
     Lần 1: vào lại nhẹ (không tắt đa nhiệm). Nếu lần sau vẫn chưa vào map thì tắt đa nhiệm và thử lại."""
@@ -5257,6 +5271,10 @@ def start_tool():
                     map_watch_tick(packages)
                 except Exception:
                     pass
+                try:
+                    inactivity_check_tick(packages)
+                except Exception:
+                    pass
                 # === UPGRADE INTEGRATIONS INTO MAIN LOOP ===
                 try:
                     antiban_check_predicted_wave()  # UPGRADE #1
@@ -5891,8 +5909,8 @@ def show_banner():
     for k, label in entries:
         if k == "0":
             continue
-        name_color = C.DGRN if k == "1" else C.WHT
-        print(f" {C.LPUR}[{k}]{C.R} {name_color}{clip(label, w - 8)}{C.R}")
+        num_color = C.DGRN if k == "1" else C.LPUR
+        print(f" {num_color}[{k}]{C.R} {C.WHT}{clip(label, w - 8)}{C.R}")
     print(f" {C.RED}[0] {dict(entries)['0']}{C.R}")
     print(box_bot(w))
 
@@ -8395,7 +8413,6 @@ def _lib_manage():
 def _lib_sync():
     clear_screen()
     section_title("SYNC SCRIPT SANG EXECUTOR / TAB")
-    flash("Đang đồng bộ script...", "info")
     data = _lib_load()
     if not data["scripts"]:
         wait_enter()
@@ -8515,10 +8532,9 @@ def _scan_executor_instances():
 def _pick_executor_targets(kind):
     """Hiện các bản executor tìm được, người dùng chọn số. kind = 'autoexec' hoặc 'scripts'.
     Trả về [(tên, thư mục đích)] đã chọn. Bản không hỗ trợ (không có mục scripts) bị bỏ qua."""
-    flash("Đang quét executor...", "info")
     instances = _scan_executor_instances()
     if not instances:
-        flash("Chưa có executor nào (không thấy thư mục kiểu delta1, codex2...)", "warn")
+        msg_err("Không tìm thấy bản executor nào trên máy (thư mục kiểu delta1, codex2...).")
         wait_enter()
         return []
     rows = []
@@ -8561,7 +8577,7 @@ def _write_file_to_targets(src_path, fname, targets):
             ok += 1
             print(f" {C.GRN}✓{C.R} {label}: {dst}")
         else:
-            flash(f"Không ghi được file vào {label}", "err")
+            print(f" {C.RED}✗{C.R} {label}: không ghi được")
     return ok
 
 def _lib_add_to_executor_scripts():
@@ -8640,7 +8656,7 @@ def menu_autoexec_pro():
         elif sub == "1":
             _lib_add_script()
         elif sub == "2":
-            run_action(_lib_add_to_executor_scripts)
+            _lib_add_to_executor_scripts()
         elif sub == "3":
             _lib_manage()
         elif sub == "4":
@@ -9635,10 +9651,28 @@ def menu_stop_timer():
         else:
             invalid_choice(sub)
 
+def toggle_inactivity_rejoin():
+    global INACTIVITY_REJOIN_ON
+    INACTIVITY_REJOIN_ON = not INACTIVITY_REJOIN_ON
+    save_config_file()
+    msg_done("Tự quét và vào lại khi không hoạt động: " + ("BẬT" if INACTIVITY_REJOIN_ON else "TẮT"))
+    time.sleep(1.2)
+
+def set_inactivity_min():
+    global INACTIVITY_REJOIN_MIN
+    raw = ask("Nhập số phút không hoạt động trước khi vào lại (1–60):").strip()
+    if not raw.isdigit() or not (1 <= int(raw) <= 60):
+        msg_err("Phải là số từ 1 đến 60.")
+        time.sleep(1.2)
+        return
+    INACTIVITY_REJOIN_MIN = int(raw)
+    save_config_file()
+    msg_done(f"Không hoạt động {INACTIVITY_REJOIN_MIN} phút thì vào lại map.")
+    time.sleep(1.2)
+
 def toggle_auto_login_key():
     global AUTO_LOGIN_KEY
     AUTO_LOGIN_KEY = not AUTO_LOGIN_KEY
-    flash("Đang lưu cấu hình...", "info")
     save_config_file()
     msg_done("Tự động nhập key đã lưu: " + ("BẬT" if AUTO_LOGIN_KEY else "TẮT (sẽ hỏi nhập key khi mở tool)"))
     time.sleep(1.2)
@@ -9646,7 +9680,6 @@ def toggle_auto_login_key():
 def toggle_retry_countdown():
     global RETRY_COUNTDOWN_ON
     RETRY_COUNTDOWN_ON = not RETRY_COUNTDOWN_ON
-    flash("Đang lưu cấu hình...", "info")
     save_config_file()
     msg_done("Đếm ngược trước khi rejoin: " + (f"BẬT ({RETRY_COUNTDOWN_SECONDS} giây)" if RETRY_COUNTDOWN_ON else "TẮT (rejoin ngay)"))
     time.sleep(1.2)
@@ -9654,14 +9687,12 @@ def toggle_retry_countdown():
 def toggle_monitor_only():
     global MONITOR_ONLY
     MONITOR_ONLY = not MONITOR_ONLY
-    flash("Đang lưu cấu hình...", "info")
     save_config_file()
     msg_done("Chế độ chỉ theo dõi: " + ("BẬT (không rejoin, vẫn gửi cảnh báo)" if MONITOR_ONLY else "TẮT"))
     time.sleep(1.2)
 
 def toggle_screen_archive():
     SCREEN_ARCHIVE["enabled"] = not SCREEN_ARCHIVE.get("enabled", False)
-    flash("Đang lưu cấu hình...", "info")
     save_config_file()
     msg_done("Lưu ảnh khi có lỗi nghiêm trọng: " + ("BẬT" if SCREEN_ARCHIVE["enabled"] else "TẮT"))
     if SCREEN_ARCHIVE["enabled"]:
@@ -10428,11 +10459,11 @@ def menu_webhook():
         if sub == "0":
             return
         elif sub == "1":
-            run_action(_webhook_set_url)
+            _webhook_set_url()
         elif sub == "2":
-            run_action(_webhook_set_uid)
+            _webhook_set_uid()
         elif sub == "3":
-            run_action(_webhook_delete)
+            _webhook_delete()
         else:
             invalid_choice(sub)
 
@@ -10736,6 +10767,8 @@ def menu_settings():
         ("Tự động start khi khởi động", menu_autostart_boot),
         ("Đếm ngược 5 giây trước khi rejoin", toggle_retry_countdown),
         ("Tự động nhập key đã lưu", toggle_auto_login_key),
+        ("Tự quét và vào lại khi không hoạt động", toggle_inactivity_rejoin),
+        ("Phút không hoạt động trước khi vào lại", set_inactivity_min),
     ]
     while True:
         clear_screen()
@@ -10751,6 +10784,10 @@ def menu_settings():
                 shown = f"{label} [{C.GRN}Bật{C.R}]" if RETRY_COUNTDOWN_ON else f"{label} [{C.GRY}Tắt{C.R}]"
             elif label == "Tự động nhập key đã lưu":
                 shown = f"{label} [{C.GRN}Bật{C.R}]" if AUTO_LOGIN_KEY else f"{label} [{C.GRY}Tắt{C.R}]"
+            elif label == "Tự quét và vào lại khi không hoạt động":
+                shown = f"{label} [{C.GRN}Bật{C.R}]" if INACTIVITY_REJOIN_ON else f"{label} [{C.GRY}Tắt{C.R}]"
+            elif label == "Phút không hoạt động trước khi vào lại":
+                shown = f"{label} [{C.WHT}{INACTIVITY_REJOIN_MIN} phút{C.R}]"
             print(f"{C.LPUR}[{i}]{C.R} {C.WHT}{shown}{C.R}")
         print(f"{C.RED}[0] Quay lại{C.R}\n")
         sub = input("Chọn: ").strip()
@@ -10794,8 +10831,6 @@ def verify_and_start():
             continue
         if choice == "0":
             exit_tool()
-        if choice not in ("0", "1"):
-            flash("Đang mở menu...", "info")
         if choice == "1":
             start_tool()
         elif choice == "2":
@@ -10822,8 +10857,6 @@ def verify_and_start():
             menu_anti_afk()
         elif choice == "13":
             menu_settings()
-        if choice not in ("0", "1"):
-            flash("Đã thoát menu", "ok")
 
 
 def menu_autostart_boot():
